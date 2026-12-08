@@ -90,6 +90,7 @@ interface Payload {
 		user?: User;
 		author_association?: string;
 		labels?: Array<{ name?: string }>;
+		type?: { name?: string } | null;
 	};
 	comment?: {
 		id?: number;
@@ -138,6 +139,9 @@ interface Payload {
 	before?: string;
 	after?: string;
 }
+
+/** Organization issue types that track roadmap work rather than fixes. */
+const ROADMAP_ISSUE_TYPES = new Set(["theme", "initiative"]);
 
 const MAINTAINER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
@@ -258,6 +262,10 @@ export function normalize(
 		if (!issue?.id || !issue.number) return { skip: "issue payload incomplete" };
 		if (sender.endsWith("[bot]"))
 			return { skip: "issues opened by bots are not taken on automatically" };
+		// Roadmap tracking issues are not work for the bot, whoever files them.
+		const issueType = issue.type?.name;
+		if (issueType && ROADMAP_ISSUE_TYPES.has(issueType.toLowerCase()))
+			return { skip: `${issueType} issues are roadmap tracking, not taken on automatically` };
 		const openerIsMaintainer = isMaintainer(config, sender, issue.author_association) !== null;
 		// Maintainers assign the bot explicitly when they want it on their own issues.
 		if (openerIsMaintainer && !config.autoIntakeMaintainers)
