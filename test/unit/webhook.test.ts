@@ -32,6 +32,26 @@ describe("webhook admission", () => {
 		expect(normalize(off, "issues", opened)).toHaveProperty("skip");
 	});
 
+	it("does not take in roadmap Theme or Initiative issues automatically", () => {
+		const on = readConfig({ BOT_CONFIG: testConfig("file:///x", { autoIntake: true }) });
+		const opened = (type: string) => ({
+			action: "opened",
+			repository,
+			sender: { login: "someone" },
+			issue: {
+				id: 7,
+				number: 11,
+				title: "t",
+				body: "b",
+				user: { login: "someone" },
+				type: { name: type },
+			},
+		});
+		expect(normalize(on, "issues", opened("Theme"))).toHaveProperty("skip");
+		expect(normalize(on, "issues", opened("Initiative"))).toHaveProperty("skip");
+		expect(normalize(on, "issues", opened("Bug"))).toMatchObject({ provenance: "auto-intake" });
+	});
+
 	it("creates a case only for a maintainer assigning the bot", () => {
 		const payload = {
 			action: "assigned",
