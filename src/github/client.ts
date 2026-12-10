@@ -97,16 +97,40 @@ export class GitHubClient {
 	}
 
 	/** A check run's annotations: where code scanners such as CodeQL report what they found. */
-	async checkAnnotations(
-		checkRunId: number,
-	): Promise<Array<{ path: string; line: number; level: string; message: string }>> {
-		const annotations = await this.request<
-			Array<{ path: string; start_line: number; annotation_level: string; message: string }>
-		>("GET", this.repoPath(`/check-runs/${checkRunId}/annotations?per_page=50`));
+	async checkAnnotations(checkRunId: number): Promise<
+		Array<{
+			path: string;
+			line: number;
+			endLine: number;
+			level: string;
+			title: string;
+			message: string;
+		}>
+	> {
+		type Annotation = {
+			path: string;
+			start_line: number;
+			end_line?: number | null;
+			annotation_level: string;
+			title?: string | null;
+			message: string;
+		};
+		const annotations: Annotation[] = [];
+		// GitHub caps a page at 50 annotations; read up to 500.
+		for (let page = 1; page <= 10; page++) {
+			const batch = await this.request<Annotation[]>(
+				"GET",
+				this.repoPath(`/check-runs/${checkRunId}/annotations?per_page=50&page=${page}`),
+			);
+			annotations.push(...batch);
+			if (batch.length < 50) break;
+		}
 		return annotations.map((a) => ({
 			path: a.path,
 			line: a.start_line,
+			endLine: a.end_line ?? a.start_line,
 			level: a.annotation_level,
+			title: a.title ?? "",
 			message: a.message,
 		}));
 	}

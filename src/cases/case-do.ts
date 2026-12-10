@@ -108,6 +108,8 @@ const MAX_SCREENSHOTS = 30;
 const MODEL_RETRIES = 3;
 /** Re-runs of a required check that failed for infrastructure reasons, per head. */
 const MAX_RERUNS = 2;
+/** The GitHub App that reports code scanning (CodeQL) results as check runs. */
+const CODE_SCANNING_APP = "github-advanced-security";
 /** Fresh runs after a run hits its time limit, before a human is asked. */
 const RUN_CONTINUATIONS = 3;
 /** How long past the run limit a tool call already running may take to finish before the run is stopped anyway. */
@@ -167,6 +169,8 @@ interface CheckFailure {
 	readonly classification: string;
 	readonly output: string;
 	readonly firstAt: number;
+	/** A neutral code scanning check, sent only when it has alerts. */
+	readonly scanAlerts?: boolean;
 }
 
 const STATUS_LABELS = {
@@ -539,6 +543,7 @@ export class CaseDO extends DurableObject<Env> {
 			caseState: () => (this.store.identity() ? this.#caseState() : ""),
 			ciLog: (checkRunId, lines) => this.#ciLog(checkRunId, lines),
 			rerunCheck: (checkRunId) => this.#rerunCheck(checkRunId),
+			codeScanningAlerts: () => this.#codeScanningAlerts(),
 			childModel: () => {
 				const ref =
 					(faultsEnabled(this.config) ? this.store.getMeta<string>("fixtureChildModel") : null) ??
@@ -2075,12 +2080,17 @@ export class CaseDO extends DurableObject<Env> {
 		// Clear administrative and infrastructure noise, stale runs and successes
 		// are evidence only. Anything that may need the author goes to it.
 		// A skipped check is never a code failure; it stays in the status evidence only.
+		// Code scanning reports alerts it does not block on as a neutral check,
+		// which counts as passing; the author still has to hear about them.
+		const scanAlerts = event.actor === CODE_SCANNING_APP && p.conclusion === "neutral";
 		if (
-			!["code", "unknown"].includes(classification.classification) ||
-			p.headSha !== head ||
-			outcomeOf(p.conclusion) === "skipped"
+			!scanAlerts &&
+			(!["code", "unknown"].includes(classification.classification) ||
+				p.headSha !== head ||
+				outcomeOf(p.conclusion) === "skipped")
 		)
 			return null;
+		if (p.headSha !== head) return null;
 		// Batch: a CI run fails many checks at once, and each must not start its own author run.
 		const failures = this.store.getMeta<CheckFailure[]>("checkFailures") ?? [];
 		failures.push({
@@ -2088,9 +2098,12 @@ export class CaseDO extends DurableObject<Env> {
 			checkRunId: p.checkRunId,
 			name: p.name,
 			url: p.url,
-			classification: `${classification.classification} (${classification.reason})`,
+			classification: scanAlerts
+				? "code scanning alerts (neutral: reported, not blocking)"
+				: `${classification.classification} (${classification.reason})`,
 			output: [p.output.title, p.output.summary, p.output.text].filter(Boolean).join("\n\n"),
 			firstAt: failures[0]?.firstAt ?? Date.now(),
+			...(scanAlerts ? { scanAlerts: true } : {}),
 		});
 		this.store.setMeta("checkFailures", failures);
 		void this.#schedule("checks", Date.now() + this.config.checkSettleMs);
@@ -2139,6 +2152,56 @@ export class CaseDO extends DurableObject<Env> {
 		return `${all.length > count ? `[last ${count} of ${all.length} lines]\n` : ""}${all.slice(-count).join("\n")}`;
 	}
 
+	/**
+	 * The annotations of the latest code scanning check runs on the current
+	 * head: the alerts in code the pull request changed. Read through the
+	 * checks API, which needs no security-events permission.
+	 */
+	async #codeScanningAlerts(): Promise<string> {
+		const head = this.#currentHead();
+		if (!head) return "The pull request has no head yet, so there are no code scanning results.";
+		// The latest completed run per check: a newer run still in progress has no annotations yet.
+		const latest = new Map<string, number>();
+		const pending = new Set<string>();
+		for (const v of this.store.verifications()) {
+			if (v.commitSha !== head || v.environment !== `github:${CODE_SCANNING_APP}`) continue;
+			if (v.outcome === "queued" || v.outcome === "running") {
+				pending.add(v.name);
+				continue;
+			}
+			const id = Number(/^check:(\d+)$/.exec(v.id)?.[1]);
+			if (id > (latest.get(v.name) ?? 0)) latest.set(v.name, id);
+		}
+		const note = pending.size
+			? `\n\nStill running on this head: ${[...pending].join(", ")}; its results may differ.`
+			: "";
+		if (latest.size === 0)
+			return `No code scanning check has completed on ${head.slice(0, 12)} yet.${note}`;
+		const github = this.#github();
+		const sections = await Promise.all(
+			[...latest].map(async ([name, id]) => {
+				const v = this.store.verification(`check:${id}`)!;
+				const header = `### ${name} (check run ${id}, ${v.outcome})`;
+				let annotations;
+				try {
+					annotations = await github.checkAnnotations(id);
+				} catch (error) {
+					return `${header}\nCould not read its alerts: ${errorMessage(error)}`;
+				}
+				if (annotations.length === 0)
+					return `${header}\nNo alerts in code this pull request changed.`;
+				return `${header}\n${annotations.length} alert(s) in code this pull request changed:\n\n${annotations
+					.map(
+						(a) =>
+							`- ${a.path}:${a.line}${a.endLine !== a.line ? `-${a.endLine}` : ""} [${a.level}] ${a.title || "alert"}\n  ${a.message.replace(/\n/g, "\n  ")}`,
+					)
+					.join("\n")}`;
+			}),
+		);
+		this.store.log("code-scanning.read", { head, checks: latest.size });
+		return `Code scanning on ${head.slice(0, 12)}:\n\n${sections.join("\n\n")}${note}`;
+	}
+
 	/** Send the failing checks on the current head as one message once CI has gone quiet. */
 	async #checksJob(): Promise<LifecycleJobOutcome | void> {
 		if (this.store.state() !== "active") return;
@@ -2157,16 +2220,33 @@ export class CaseDO extends DurableObject<Env> {
 		if (running && Date.now() - failures[0]!.firstAt < 10 * 60_000)
 			return { rescheduleAt: Date.now() + this.config.checkSettleMs };
 		this.store.setMeta("checkFailures", []);
-		const per = Math.max(500, Math.floor(8000 / failures.length));
-		const body = failures
+		// A neutral code scanning check with no alerts in changed code needs nothing from the author.
+		const github = this.#github();
+		const sent = (
+			await Promise.all(
+				failures.map(async (f) =>
+					!f.scanAlerts ||
+					(await github.checkAnnotations(f.checkRunId).then(
+						(a) => a.length > 0,
+						() => true,
+					))
+						? f
+						: null,
+				),
+			)
+		).filter((f): f is CheckFailure => f !== null);
+		if (sent.length === 0) return;
+		const onlyAlerts = sent.every((f) => f.scanAlerts);
+		const per = Math.max(500, Math.floor(8000 / sent.length));
+		const body = sent
 			.map(
 				(f) =>
 					`### ${f.name}\nCheck run: ${f.checkRunId}${f.url ? `\nLink: ${f.url}` : ""}\nClassification: ${f.classification}\n\n${f.output.slice(0, per) || "(no output in the check run; read its log with ci_log)"}`,
 			)
 			.join("\n\n");
 		await this.#submitToAuthor(
-			`checks:${head}:${(await sha256Hex(failures.map((f) => f.name).join("\n"))).slice(0, 16)}`,
-			`## Checks failed on ${head!.slice(0, 12)}\nFrom: CI (github:check_run)\n\n${failures.length} check(s) failed on the current head. Judge which are about your change and which are environment or flaky; read the tail of any check's log with ci_log and its check run id. Fix what your change caused; re-run a check you judge flaky with rerun_check. Record your conclusion in the work plan; reply on the pull request only when a maintainer has to act, and not again for later runs with the same cause.\n\n${body}`,
+			`checks:${head}:${(await sha256Hex(sent.map((f) => f.name).join("\n"))).slice(0, 16)}`,
+			`## ${onlyAlerts ? "Code scanning alerts" : "Checks failed"} on ${head!.slice(0, 12)}\nFrom: CI (github:check_run)\n\n${onlyAlerts ? `${sent.length} code scanning check(s) reported alerts` : `${sent.length} check(s) failed or reported alerts`} on the current head. Judge which are about your change and which are environment or flaky; read the tail of any check's log with ci_log and its check run id. Fix what your change caused; re-run a check you judge flaky with rerun_check. Read code scanning alerts (CodeQL) with code_scanning_alerts, even when the check is neutral. Record your conclusion in the work plan; reply on the pull request only when a maintainer has to act, and not again for later runs with the same cause.\n\n${body}`,
 		);
 	}
 

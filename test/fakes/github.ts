@@ -54,7 +54,14 @@ export class FakeGitHub {
 	/** Check run annotations by check run id. */
 	annotations = new Map<
 		number,
-		Array<{ path: string; start_line: number; annotation_level: string; message: string }>
+		Array<{
+			path: string;
+			start_line: number;
+			end_line?: number;
+			annotation_level: string;
+			title?: string;
+			message: string;
+		}>
 	>();
 	/** Check runs the bot created itself. */
 	statusChecks: FakeCheckRun[] = [];
