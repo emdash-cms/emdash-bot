@@ -90,6 +90,7 @@ function checkRun(
 	conclusion: string,
 	summary = "",
 	id = Math.floor(Math.random() * 1e9),
+	app = "github-actions",
 ) {
 	bot.github.checkRuns.push({
 		id,
@@ -109,7 +110,7 @@ function checkRun(
 			status: "completed",
 			conclusion,
 			output: { title: "", summary, text: "" },
-			app: { slug: "github-actions" },
+			app: { slug: app },
 			check_suite: { head_branch: branch },
 			pull_requests: [{ number }],
 		},
@@ -703,6 +704,94 @@ describe("review repair and asynchronous CI", () => {
 		expect(JSON.stringify(logResult.content)).toContain(
 			"greet.test.js:193 [failure] 'https://example.com' may be followed by an arbitrary host name.",
 		);
+	});
+
+	it("tells the author about a neutral code scanning check and lists its alerts", async () => {
+		bot = await startBot();
+		const caseId = issueCaseId(44);
+		const branch = "emdash-bot/issue-44";
+		const script = {
+			rounds: [
+				twoRoundScript.rounds[0],
+				{
+					steps: [
+						{ tool: "code_scanning_alerts", args: {} },
+						{ tool: "handoff", args: { reason: "alerts read", nextAction: "fix them" } },
+					],
+				},
+			],
+		};
+		await bot.webhook("issues", assignIssue({ issueId: 44, number: 44, script }));
+		const first = await publishedCount(bot, caseId, 1);
+		const pr = first.publications[0].prNumber;
+		const head = bot.github.head(REPO, branch)!;
+		bot.github.annotations.set(4545, [
+			{
+				path: "greet.js",
+				start_line: 80,
+				end_line: 84,
+				annotation_level: "warning",
+				title: "Shell command built from environment values",
+				message: "This shell command depends on an uncontrolled absolute path.",
+			},
+		]);
+		await checkRun(
+			bot,
+			pr,
+			branch,
+			head,
+			"CodeQL",
+			"neutral",
+			"1 medium",
+			4545,
+			"github-advanced-security",
+		);
+		await bot.waitFor("handoff", async () => {
+			const r = await bot!.inspect(caseId);
+			return r.log.some((e: any) => e.type === "handoff") ? r : null;
+		});
+		const evidence = await bot.ops(`cases/${caseId}/evidence`);
+		const transcript = JSON.stringify(evidence.transcript);
+		expect(transcript).toContain("## Code scanning alerts on");
+		expect(transcript).toContain("Check run: 4545");
+		expect(transcript).toContain("code scanning alerts (neutral");
+		const result = evidence.transcript
+			.flatMap((e: any) => e.model ?? [])
+			.find((m: any) => m.role === "toolResult" && m.toolName === "code_scanning_alerts");
+		const text = JSON.stringify(result.content);
+		expect(text).toContain("CodeQL (check run 4545, succeeded)");
+		expect(text).toContain("greet.js:80-84 [warning] Shell command built from environment values");
+		expect(text).toContain("uncontrolled absolute path");
+	});
+
+	it("does not wake the author for a neutral check without code scanning alerts", async () => {
+		bot = await startBot();
+		const caseId = issueCaseId(45);
+		const branch = "emdash-bot/issue-45";
+		await bot.webhook("issues", assignIssue({ issueId: 45, number: 45, script: twoRoundScript }));
+		const first = await publishedCount(bot, caseId, 1);
+		const pr = first.publications[0].prNumber;
+		const head = bot.github.head(REPO, branch)!;
+		// CodeQL neutral with no alerts in changed code, and a neutral check from another app.
+		await checkRun(
+			bot,
+			pr,
+			branch,
+			head,
+			"CodeQL",
+			"neutral",
+			"",
+			4646,
+			"github-advanced-security",
+		);
+		await checkRun(bot, pr, branch, head, "Lint", "neutral", "", 4747);
+		await new Promise((r) => setTimeout(r, 1500));
+		const record = await bot.inspect(caseId);
+		const evidence = await bot.ops(`cases/${caseId}/evidence`);
+		const transcript = JSON.stringify(evidence.transcript);
+		expect(transcript).not.toContain("## Code scanning alerts");
+		expect(transcript).not.toContain("## Checks failed");
+		expect(authorRuns(record)).toHaveLength(1);
 	});
 
 	it("ends the case when its issue closes after its pull request already closed", async () => {
